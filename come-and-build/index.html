@@ -536,6 +536,7 @@ Your agent automatically uses your latest System Prompt and Knowledge Base docum
           if (proxyRes.ok) {
             const data = await proxyRes.json();
             if (data && data.reply) return data.reply;
+            return '*(Received an empty response from /api/chat.)*';
           } else {
             const errData = await proxyRes.json().catch(() => ({}));
             return `**Backend Error (HTTP ${proxyRes.status}):** ${errData.error || 'Could not reach /api/chat'}\n\n- Check Vercel **Project Settings → Environment Variables** for \`GEMINI_API_KEY\`.\n- Make sure \`come-and-build/api/chat.js\` is pushed to GitHub.`;
@@ -544,10 +545,57 @@ Your agent automatically uses your latest System Prompt and Knowledge Base docum
           return `**Connection Error:** ${err.message}\n\n*(Could not reach \`/api/chat\`. If you are testing locally, run \`npx vercel dev\` or paste a Gemini API key in **Agent Config**.)*`;
         }
       }
+
+      // 2. Direct Gemini API call when a key is entered in Agent Config
+      let fullSystem = systemPrompt || 'You are a helpful AI assistant.';
+      if (ragChunks && ragChunks.length > 0) {
+        const contextBlock = ragChunks
+          .map((c, i) => `[Source ${i + 1}: ${c.docTitle}]\n${c.text}`)
+          .join('\n\n');
+        fullSystem += `\n\nUse the following retrieved Knowledge Base context to answer accurately. Cite the source name when relevant:\n\n${contextBlock}`;
+      }
+
+      const contents = [];
+      (history || []).slice(-8).forEach(m => {
+        if (m && m.content) {
+          contents.push({
+            role: m.role === 'assistant' ? 'model' : 'user',
+            parts: [{ text: String(m.content) }]
+          });
+        }
+      });
+      contents.push({ role: 'user', parts: [{ text: userMessage }] });
+
+      const payload = {
+        systemInstruction: { parts: [{ text: fullSystem }] },
+        contents,
+        generationConfig: {
+          temperature: Number(temperature) || 0.4,
+          maxOutputTokens: 1024
+        }
+      };
+
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${encodeURIComponent(effectiveKey)}`;
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.error?.message || `Gemini API returned HTTP ${res.status}`);
+      }
+
+      const data = await res.json();
+      const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+      if (!text) throw new Error('Empty response from Gemini API');
+      return text;
     }
 
     async function streamTextIntoMessage(convId, msgId, fullText) {
-      const words = fullText.split(/(\s+)/);
+      const safeText = String(fullText || '');
+      const words = safeText.split(/(\s+)/);
       let accumulated = '';
       for (let i = 0; i < words.length; i++) {
         accumulated += words[i];
