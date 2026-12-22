@@ -1,0 +1,2039 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Come and Build — AI Agent & Chatbot Studio</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['Inter', 'system-ui', 'sans-serif'],
+            mono: ['JetBrains Mono', 'monospace'],
+          },
+          colors: {
+            brand: {
+              50: '#eef2ff',
+              100: '#e0e7ff',
+              400: '#818cf8',
+              500: '#6366f1',
+              600: '#4f46e5',
+              700: '#4338ca',
+            }
+          }
+        }
+      }
+    };
+  </script>
+  <style>
+    /* Subtle custom scrollbars */
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: rgba(148, 163, 184, 0.28); border-radius: 9999px; }
+    ::-webkit-scrollbar-thumb:hover { background: rgba(148, 163, 184, 0.48); }
+
+    /* Streaming typing cursor */
+    @keyframes blink { 0%, 100% { opacity: 1; } 50% { opacity: 0; } }
+    .cursor-blink { animation: blink 0.9s infinite; }
+
+    /* Markdown formatting inside chat bubbles */
+    .md-content p { margin-bottom: 0.5rem; }
+    .md-content p:last-child { margin-bottom: 0; }
+    .md-content ul, .md-content ol { margin: 0.4rem 0 0.5rem 1.25rem; }
+    .md-content ul { list-style-type: disc; }
+    .md-content ol { list-style-type: decimal; }
+    .md-content code:not(pre code) {
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 0.82em;
+      padding: 0.15rem 0.35rem;
+      border-radius: 0.375rem;
+      background: rgba(99, 102, 241, 0.16);
+    }
+    .md-content pre {
+      margin: 0.5rem 0;
+      border-radius: 0.75rem;
+      overflow-x: auto;
+      background: #0f172a;
+      border: 1px solid rgba(148, 163, 184, 0.22);
+    }
+    .md-content pre code {
+      display: block;
+      padding: 0.85rem 1rem;
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 0.82rem;
+      color: #e2e8f0;
+    }
+  </style>
+</head>
+<body class="bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100 font-sans antialiased selection:bg-indigo-500/30 selection:text-indigo-200">
+
+  <!-- Toast Notification Container -->
+  <div id="toast-container" class="fixed top-4 right-4 z-[100] flex flex-col gap-2 pointer-events-none"></div>
+
+  <!-- Main Application Root -->
+  <div id="app" class="min-h-screen flex flex-col"></div>
+
+  <!-- Reusable Modal Container -->
+  <div id="modal-root" class="fixed inset-0 z-50 hidden items-center justify-center bg-slate-950/75 backdrop-blur-sm p-4"></div>
+
+  <!-- Live Floating Widget Container -->
+  <div id="live-widget-root" class="fixed z-40 hidden"></div>
+
+  <script>
+    /*************************************************************************
+     * COME AND BUILD — COMPLETE CLIENT-SIDE SAAS APPLICATION
+     * Architecture:
+     * 1. Constants, Plan Limits & Stop Words
+     * 2. In-Browser RAG Engine (Chunking + TF-IDF Cosine Similarity)
+     * 3. State & LocalStorage Persistence
+     * 4. Gemini API Client (with Exponential Backoff + Local Fallback)
+     * 5. Markdown Renderer, Toast & Clipboard Helpers
+     * 6. Views: Landing, Auth, Studio (Chat, KB, Widget, Admin, Billing, Docs)
+     *************************************************************************/
+
+    const STORAGE_KEY = 'comeandbuild_state_v1';
+    const GEMINI_MODEL = 'gemini-3-flash-preview';
+    const RUNTIME_API_KEY = ""; // Injected at runtime if available
+
+    const PLAN_LIMITS = {
+      free: {
+        name: 'Free',
+        price: 0,
+        messages: 20,
+        kbDocs: 3,
+        customBranding: false
+      },
+      pro: {
+        name: 'Pro',
+        price: 29,
+        messages: 2000,
+        kbDocs: 50,
+        customBranding: true
+      }
+    };
+
+    const STOP_WORDS = new Set([
+      'the', 'is', 'at', 'which', 'on', 'and', 'a', 'an', 'in', 'to', 'of',
+      'for', 'with', 'as', 'by', 'that', 'this', 'it', 'from', 'or', 'are',
+      'be', 'was', 'were', 'can', 'will', 'how', 'what', 'do', 'does', 'you', 'your'
+    ]);
+
+    /*************************************************************************
+     * 2. IN-BROWSER RAG ENGINE (Chunking + TF-IDF Cosine Similarity)
+     *************************************************************************/
+
+    function tokenize(text) {
+      return String(text || '')
+        .toLowerCase()
+        .replace(/[^a-z0-9\s]/g, ' ')
+        .split(/\s+/)
+        .filter(w => w.length > 2 && !STOP_WORDS.has(w));
+    }
+
+    function chunkDocument(text, chunkSize = 420, overlap = 80) {
+      const clean = String(text || '').replace(/\r\n/g, '\n').trim();
+      if (!clean) return [];
+      const chunks = [];
+      let start = 0;
+      while (start < clean.length) {
+        let end = Math.min(start + chunkSize, clean.length);
+        if (end < clean.length) {
+          const lastSpace = clean.lastIndexOf(' ', end);
+          if (lastSpace > start + 150) end = lastSpace;
+        }
+        const slice = clean.slice(start, end).trim();
+        if (slice) {
+          chunks.push({
+            text: slice,
+            tokens: tokenize(slice)
+          });
+        }
+        if (end >= clean.length) break;
+        start = Math.max(0, end - overlap);
+      }
+      return chunks;
+    }
+
+    function retrieveTopChunks(query, docs, topK = 3) {
+      const qTokens = tokenize(query);
+      if (!qTokens.length || !docs.length) return [];
+
+      const allChunks = [];
+      docs.forEach(doc => {
+        (doc.chunks || []).forEach((chunk, idx) => {
+          allChunks.push({
+            docId: doc.id,
+            docTitle: doc.title,
+            chunkIndex: idx,
+            text: chunk.text,
+            tokens: chunk.tokens || tokenize(chunk.text)
+          });
+        });
+      });
+
+      if (!allChunks.length) return [];
+
+      // Document frequency for IDF weighting
+      const df = {};
+      allChunks.forEach(c => {
+        const unique = new Set(c.tokens);
+        unique.forEach(t => { df[t] = (df[t] || 0) + 1; });
+      });
+
+      const N = allChunks.length;
+      const idf = t => Math.log((N + 1) / ((df[t] || 0) + 1)) + 1;
+
+      // Query vector
+      const qTf = {};
+      qTokens.forEach(t => { qTf[t] = (qTf[t] || 0) + 1; });
+      let qNorm = 0;
+      const qVec = {};
+      Object.keys(qTf).forEach(t => {
+        const val = qTf[t] * idf(t);
+        qVec[t] = val;
+        qNorm += val * val;
+      });
+      qNorm = Math.sqrt(qNorm) || 1;
+
+      // Score each chunk
+      const scored = allChunks.map(c => {
+        const cTf = {};
+        c.tokens.forEach(t => { cTf[t] = (cTf[t] || 0) + 1; });
+        let dot = 0;
+        let cNorm = 0;
+        Object.keys(cTf).forEach(t => {
+          const val = cTf[t] * idf(t);
+          cNorm += val * val;
+          if (qVec[t]) dot += val * qVec[t];
+        });
+        cNorm = Math.sqrt(cNorm) || 1;
+        return {
+          ...c,
+          score: dot / (qNorm * cNorm)
+        };
+      });
+
+      return scored
+        .filter(item => item.score > 0.05)
+        .sort((a, b) => b.score - a.score)
+        .slice(0, topK);
+    }
+
+    /*************************************************************************
+     * 3. STATE & LOCALSTORAGE PERSISTENCE
+     *************************************************************************/
+
+    function uid(prefix = 'id') {
+      return prefix + '_' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
+    }
+
+    function createDefaultState() {
+      const sampleDoc1Text = `Come and Build Pricing & Plans:
+- Free Plan ($0/month): Includes 20 AI messages per month, up to 3 Knowledge Base documents, 1 embeddable website widget, and full prompt testing studio.
+- Pro Plan ($29/month): Includes 2,000 AI messages per month, up to 50 Knowledge Base documents, custom widget branding, team admin analytics, and priority API routing.
+- Refund Policy: All Pro subscriptions include a 14-day no-questions-asked money-back guarantee. Contact support@comeandbuild.io for billing assistance.`;
+
+      const sampleDoc2Text = `Come and Build Deployment & Widget Integration:
+To embed your AI agent on any website (Webflow, WordPress, Next.js, or plain HTML), open the Widget & Share tab, customize your brand colors and welcome message, and paste the generated <script> snippet before the closing </body> tag.
+Your agent automatically uses your latest System Prompt and Knowledge Base documents in real time without needing to redeploy the embed snippet.`;
+
+      const firstConvId = uid('conv');
+      return {
+        theme: 'dark',
+        view: 'landing', // 'landing' | 'auth' | 'studio'
+        authMode: 'signin', // 'signin' | 'signup'
+        activeTab: 'chat', // 'chat' | 'kb' | 'widget' | 'admin' | 'billing' | 'docs'
+        mobileSidebarOpen: false,
+        configPanelOpen: true,
+        users: [
+          {
+            id: 'user_demo',
+            name: 'Alex Rivera',
+            email: 'demo@comeandbuild.io',
+            password: 'password123',
+            plan: 'free',
+            messagesUsed: 2,
+            createdAt: new Date().toISOString()
+          }
+        ],
+        currentUserId: null,
+        customApiKey: '',
+        agentConfig: {
+          name: 'Come and Build Support Agent',
+          systemPrompt: 'You are a sharp, friendly AI product specialist for Come and Build. Answer concisely using the provided Knowledge Base context when available. If you cite facts from the Knowledge Base, be accurate and helpful.',
+          temperature: 0.4,
+          ragEnabled: true
+        },
+        conversations: [
+          {
+            id: firstConvId,
+            title: 'Pricing & Embed Setup',
+            updatedAt: new Date().toISOString(),
+            messages: [
+              {
+                id: uid('msg'),
+                role: 'user',
+                content: 'What is included in the Pro plan and how do I embed the widget?',
+                timestamp: new Date(Date.now() - 120000).toISOString()
+              },
+              {
+                id: uid('msg'),
+                role: 'assistant',
+                content: 'The **Pro Plan ($29/month)** includes:\n- **2,000 AI messages/month**\n- Up to **50 Knowledge Base documents**\n- Custom widget branding & team admin analytics\n- A 14-day money-back guarantee\n\nTo embed the widget, open the **Widget & Share** tab, customize your colors and greeting, and paste the `<script>` tag before your site\'s closing `</body>` tag.',
+                sources: ['Come and Build Pricing & Plans', 'Widget Integration Guide'],
+                timestamp: new Date(Date.now() - 115000).toISOString()
+              }
+            ]
+          }
+        ],
+        activeConversationId: firstConvId,
+        convSearch: '',
+        kbDocs: [
+          {
+            id: uid('doc'),
+            title: 'Come and Build Pricing & Plans',
+            sourceType: 'manual',
+            sourceUrl: '',
+            content: sampleDoc1Text,
+            chunks: chunkDocument(sampleDoc1Text),
+            createdAt: new Date().toISOString()
+          },
+          {
+            id: uid('doc'),
+            title: 'Widget Integration Guide',
+            sourceType: 'url',
+            sourceUrl: 'https://docs.comeandbuild.io/widget-embed',
+            content: sampleDoc2Text,
+            chunks: chunkDocument(sampleDoc2Text),
+            createdAt: new Date().toISOString()
+          }
+        ],
+        kbSearchQuery: '',
+        kbSearchResults: null,
+        savedPrompts: [
+          {
+            id: uid('prm'),
+            name: 'SaaS Support Specialist',
+            category: 'Support',
+            prompt: 'You are a helpful SaaS customer support specialist. Always prioritize accuracy from the Knowledge Base, keep answers under 4 sentences unless asked for detail, and offer a clear next step.'
+          },
+          {
+            id: uid('prm'),
+            name: 'Agency Sales Qualifier',
+            category: 'Sales',
+            prompt: 'You are an inbound sales concierge for a digital agency. Ask 1 qualifying question at a time about the visitor\'s timeline, goals, and budget range, while answering their product questions concisely.'
+          },
+          {
+            id: uid('prm'),
+            name: 'Technical Docs Assistant',
+            category: 'Engineering',
+            prompt: 'You are a developer documentation assistant. Provide clean, copy-pasteable code snippets, highlight required environment variables, and avoid unnecessary filler.'
+          }
+        ],
+        widgetConfig: {
+          agentName: 'Forge Assistant',
+          subtitle: 'Usually replies in seconds',
+          welcomeMessage: 'Hi there! Ask me anything about pricing, RAG setup, or embedding your AI agent.',
+          accentColor: '#6366f1',
+          position: 'bottom-right',
+          livePreviewEnabled: false,
+          widgetOpen: false,
+          widgetMessages: [
+            {
+              role: 'assistant',
+              content: 'Hi there! Ask me anything about pricing, RAG setup, or embedding your AI agent.'
+            }
+          ]
+        },
+        adminSelectedConvId: firstConvId,
+        adminSearch: '',
+        isStreaming: false
+      };
+    }
+
+    function loadState() {
+      try {
+        const raw = localStorage.getItem(STORAGE_KEY);
+        if (!raw) return createDefaultState();
+        const parsed = JSON.parse(raw);
+        const defaults = createDefaultState();
+        return {
+          ...defaults,
+          ...parsed,
+          isStreaming: false,
+          mobileSidebarOpen: false
+        };
+      } catch (err) {
+        console.warn('Resetting state due to storage error:', err);
+        return createDefaultState();
+      }
+    }
+
+    let state = loadState();
+
+    function saveState() {
+      try {
+        const toPersist = { ...state, isStreaming: false };
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(toPersist));
+      } catch (err) {
+        console.warn('Could not save state:', err);
+      }
+    }
+
+    function getCurrentUser() {
+      return state.users.find(u => u.id === state.currentUserId) || null;
+    }
+
+    function getActiveConversation() {
+      return state.conversations.find(c => c.id === state.activeConversationId) || state.conversations[0] || null;
+    }
+
+    function getUserPlanLimits() {
+      const user = getCurrentUser();
+      const planKey = user ? user.plan : 'free';
+      return PLAN_LIMITS[planKey] || PLAN_LIMITS.free;
+    }
+
+    /*************************************************************************
+     * 4. UTILITY HELPERS (Escape, Markdown, Toast, Clipboard)
+     *************************************************************************/
+
+    function escapeHtml(str) {
+      return String(str || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    function renderMarkdown(text) {
+      const safe = escapeHtml(text || '');
+      const codeBlocks = [];
+      let processed = safe.replace(/```(\w*)\n([\s\S]*?)```/g, (_, lang, code) => {
+        const idx = codeBlocks.length;
+        const cleanCode = code.trim();
+        codeBlocks.push(
+          `<div class="relative group my-2">
+            <div class="flex items-center justify-between px-3 py-1.5 bg-slate-800/90 border-b border-slate-700/80 rounded-t-xl text-[11px] font-mono text-slate-400">
+              <span>${lang || 'code'}</span>
+              <button type="button" data-copy-code="${idx}" class="copy-code-btn text-indigo-300 hover:text-white transition">Copy</button>
+            </div>
+            <pre class="!mt-0 !rounded-t-none"><code>${cleanCode}</code></pre>
+          </div>`
+        );
+        return `@@CODEBLOCK_${idx}@@`;
+      });
+
+      // Inline code
+      processed = processed.replace(/`([^`]+)`/g, '<code>$1</code>');
+      // Bold & italic
+      processed = processed.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+      processed = processed.replace(/\*([^*]+)\*/g, '<em>$1</em>');
+
+      // Lists & paragraphs
+      const lines = processed.split('\n');
+      let html = '';
+      let inUl = false;
+
+      lines.forEach(line => {
+        const trimmed = line.trim();
+        if (trimmed.startsWith('- ') || trimmed.startsWith('* ')) {
+          if (!inUl) { html += '<ul>'; inUl = true; }
+          html += `<li>${trimmed.slice(2)}</li>`;
+        } else {
+          if (inUl) { html += '</ul>'; inUl = false; }
+          if (trimmed.startsWith('@@CODEBLOCK_')) {
+            html += trimmed;
+          } else if (trimmed.length > 0) {
+            html += `<p>${trimmed}</p>`;
+          }
+        }
+      });
+      if (inUl) html += '</ul>';
+
+      // Restore code blocks
+      codeBlocks.forEach((block, idx) => {
+        html = html.replace(`@@CODEBLOCK_${idx}@@`, block);
+      });
+
+      return html;
+    }
+
+    function showToast(message, type = 'info') {
+      const container = document.getElementById('toast-container');
+      if (!container) return;
+      const colors = {
+        info: 'bg-slate-900 text-white border-slate-700',
+        success: 'bg-emerald-600 text-white border-emerald-500',
+        error: 'bg-rose-600 text-white border-rose-500',
+        warning: 'bg-amber-600 text-white border-amber-500'
+      };
+      const toast = document.createElement('div');
+      toast.className = `pointer-events-auto px-4 py-2.5 rounded-xl border shadow-xl text-sm font-medium flex items-center gap-2 transition-all duration-300 translate-y-0 opacity-100 ${colors[type] || colors.info}`;
+      toast.textContent = message;
+      container.appendChild(toast);
+      setTimeout(() => {
+        toast.classList.add('opacity-0', '-translate-y-2');
+        setTimeout(() => toast.remove(), 300);
+      }, 3000);
+    }
+
+    function copyTextToClipboard(text, label = 'Copied to clipboard!') {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+        showToast(label, 'success');
+      } catch (err) {
+        showToast('Could not copy text.', 'error');
+      }
+    }
+
+    function formatRelativeTime(iso) {
+      if (!iso) return '';
+      const diff = Math.floor((Date.now() - new Date(iso).getTime()) / 1000);
+      if (diff < 60) return 'Just now';
+      if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
+      if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
+      return new Date(iso).toLocaleDateString();
+    }
+
+    /*************************************************************************
+     * 5. GEMINI API CLIENT (With Exponential Backoff + Smart Local Fallback)
+     *************************************************************************/
+
+    async function callLLM({ userMessage, history, systemPrompt, temperature, ragChunks }) {
+      const effectiveKey = (state.customApiKey || RUNTIME_API_KEY || '').trim();
+
+      let fullSystem = systemPrompt || 'You are a helpful AI assistant.';
+      if (ragChunks && ragChunks.length > 0) {
+        const contextBlock = ragChunks
+          .map((c, i) => `[Source ${i + 1}: ${c.docTitle}]\n${c.text}`)
+          .join('\n\n');
+        fullSystem += `\n\nUse the following retrieved Knowledge Base context to answer accurately. Cite the source name when relevant:\n\n${contextBlock}`;
+      }
+
+      // If no API key is configured, return an intelligent RAG-grounded local response
+      if (!effectiveKey) {
+        await new Promise(r => setTimeout(r, 450));
+        if (ragChunks && ragChunks.length > 0) {
+          const top = ragChunks[0];
+          return `Based on **${top.docTitle}**:\n\n${top.text}\n\n*(Local Demo Mode — add a Gemini API key in the **Agent Config** panel to enable live LLM generation.)*`;
+        }
+        return `I received your message: *"${userMessage}"*.\n\n- **Active Agent:** ${state.agentConfig.name}\n- **RAG Status:** ${state.agentConfig.ragEnabled ? `Enabled (${state.kbDocs.length} docs indexed)` : 'Disabled'}\n\n*(Running in Local Demo Mode. Add a Gemini API key in **Agent Config** to stream live responses from \`${GEMINI_MODEL}\`.)*`;
+      }
+
+      const contents = [];
+      (history || []).slice(-8).forEach(m => {
+        contents.push({
+          role: m.role === 'assistant' ? 'model' : 'user',
+          parts: [{ text: m.content }]
+        });
+      });
+      contents.push({ role: 'user', parts: [{ text: userMessage }] });
+
+      const payload = {
+        systemInstruction: { parts: [{ text: fullSystem }] },
+        contents,
+        generationConfig: {
+          temperature: Number(temperature) || 0.4,
+          maxOutputTokens: 1024
+        }
+      };
+
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${encodeURIComponent(effectiveKey)}`;
+      const delays = [800, 1600, 3200];
+
+      for (let attempt = 0; attempt <= delays.length; attempt++) {
+        try {
+          const res = await fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+          });
+          if (!res.ok) {
+            const errData = await res.json().catch(() => ({}));
+            throw new Error(errData.error?.message || `HTTP ${res.status}`);
+          }
+          const data = await res.json();
+          const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+          if (!text) throw new Error('Empty response from Gemini API');
+          return text;
+        } catch (err) {
+          if (attempt < delays.length) {
+            await new Promise(r => setTimeout(r, delays[attempt]));
+          } else {
+            // Graceful fallback with RAG context if API fails
+            if (ragChunks && ragChunks.length > 0) {
+              return `*(API unreachable: ${err.message}. Showing top Knowledge Base match instead)*\n\n**${ragChunks[0].docTitle}:**\n${ragChunks[0].text}`;
+            }
+            throw err;
+          }
+        }
+      }
+    }
+
+    async function streamTextIntoMessage(convId, msgId, fullText) {
+      const words = fullText.split(/(\s+)/);
+      let accumulated = '';
+      for (let i = 0; i < words.length; i++) {
+        accumulated += words[i];
+        const conv = state.conversations.find(c => c.id === convId);
+        if (!conv) break;
+        const msg = conv.messages.find(m => m.id === msgId);
+        if (!msg) break;
+        msg.content = accumulated;
+
+        // Lightweight DOM update for smooth streaming without full re-render flicker
+        const bubble = document.getElementById(`msg-content-${msgId}`);
+        if (bubble) {
+          bubble.innerHTML = renderMarkdown(accumulated) + '<span class="inline-block w-1.5 h-4 bg-indigo-400 ml-0.5 align-middle cursor-blink"></span>';
+          const scroller = document.getElementById('chat-messages-scroll');
+          if (scroller) scroller.scrollTop = scroller.scrollHeight;
+        }
+        if (i % 3 === 0) await new Promise(r => setTimeout(r, 14));
+      }
+    }
+
+    /*************************************************************************
+     * 6. MODAL ENGINE (Stripe Test Mode Checkout, Saved Prompt Editor, etc.)
+     *************************************************************************/
+
+    function openModal(htmlContent) {
+      const root = document.getElementById('modal-root');
+      root.innerHTML = htmlContent;
+      root.classList.remove('hidden');
+      root.classList.add('flex');
+    }
+
+    function closeModal() {
+      const root = document.getElementById('modal-root');
+      root.classList.add('hidden');
+      root.classList.remove('flex');
+      root.innerHTML = '';
+    }
+
+    function openStripeCheckoutModal() {
+      openModal(`
+        <div class="w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl overflow-hidden">
+          <div class="px-6 py-4 bg-gradient-to-r from-indigo-600 to-violet-600 text-white flex items-center justify-between">
+            <div>
+              <span class="inline-block px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider bg-amber-400 text-slate-950 rounded-full mb-1">Stripe Test Mode</span>
+              <h3 class="text-lg font-bold">Upgrade to Come and Build Pro</h3>
+            </div>
+            <button type="button" onclick="closeModal()" class="p-1.5 rounded-lg hover:bg-white/15 transition text-white">✕</button>
+          </div>
+          <form id="stripe-checkout-form" class="p-6 space-y-4">
+            <div class="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 flex items-center justify-between">
+              <div>
+                <p class="font-semibold text-sm">Pro Monthly Subscription</p>
+                <p class="text-xs text-slate-500 dark:text-slate-400">2,000 msgs/mo • 50 KB docs • White-label widget</p>
+              </div>
+              <span class="text-xl font-extrabold text-indigo-600 dark:text-indigo-400">$29<span class="text-xs font-normal">/mo</span></span>
+            </div>
+
+            <div>
+              <label class="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">Cardholder Name</label>
+              <input type="text" required value="${escapeHtml(getCurrentUser()?.name || 'Alex Rivera')}" class="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+            </div>
+
+            <div>
+              <label class="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">Test Card Number</label>
+              <input type="text" required value="4242 4242 4242 4242" class="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+            </div>
+
+            <div class="grid grid-cols-2 gap-3">
+              <div>
+                <label class="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">Expiry</label>
+                <input type="text" required value="12/28" class="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+              </div>
+              <div>
+                <label class="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">CVC</label>
+                <input type="text" required value="424" class="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+              </div>
+            </div>
+
+            <button type="submit" id="stripe-pay-btn" class="w-full py-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-semibold text-sm shadow-lg shadow-indigo-500/25 transition">
+              Pay $29.00 (Test Mode)
+            </button>
+            <p class="text-[11px] text-center text-slate-500 dark:text-slate-400">Simulated Stripe test checkout. No real card is charged.</p>
+          </form>
+        </div>
+      `);
+
+      document.getElementById('stripe-checkout-form').addEventListener('submit', async e => {
+        e.preventDefault();
+        const btn = document.getElementById('stripe-pay-btn');
+        btn.disabled = true;
+        btn.textContent = 'Processing test payment...';
+        await new Promise(r => setTimeout(r, 900));
+        const user = getCurrentUser();
+        if (user) {
+          user.plan = 'pro';
+          saveState();
+        }
+        closeModal();
+        showToast('Welcome to Come and Build Pro! Limits upgraded.', 'success');
+        render();
+      });
+    }
+
+    function openNewPromptModal() {
+      openModal(`
+        <div class="w-full max-w-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl overflow-hidden">
+          <div class="px-6 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+            <h3 class="font-bold text-base">Save New Prompt Template</h3>
+            <button type="button" onclick="closeModal()" class="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800">✕</button>
+          </div>
+          <form id="new-prompt-form" class="p-6 space-y-4">
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">Template Name</label>
+                <input id="prm-name" type="text" required placeholder="e.g., Onboarding Concierge" class="w-full px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+              </div>
+              <div>
+                <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">Category</label>
+                <input id="prm-cat" type="text" value="Custom" class="w-full px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+              </div>
+            </div>
+            <div>
+              <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">System Prompt Instructions</label>
+              <textarea id="prm-body" rows="5" required placeholder="Define the agent's persona, tone, and guardrails..." class="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500">${escapeHtml(state.agentConfig.systemPrompt)}</textarea>
+            </div>
+            <div class="flex justify-end gap-2">
+              <button type="button" onclick="closeModal()" class="px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-sm font-medium">Cancel</button>
+              <button type="submit" class="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-sm font-semibold">Save Template</button>
+            </div>
+          </form>
+        </div>
+      `);
+
+      document.getElementById('new-prompt-form').addEventListener('submit', e => {
+        e.preventDefault();
+        const name = document.getElementById('prm-name').value.trim();
+        const category = document.getElementById('prm-cat').value.trim() || 'Custom';
+        const prompt = document.getElementById('prm-body').value.trim();
+        if (!name || !prompt) return;
+        state.savedPrompts.unshift({ id: uid('prm'), name, category, prompt });
+        saveState();
+        closeModal();
+        showToast(`Saved prompt "${name}"`, 'success');
+        render();
+      });
+    }
+
+    /*************************************************************************
+     * 7. CORE ACTIONS (Auth, Chat, KB, Widget, Admin)
+     *************************************************************************/
+
+    function toggleTheme() {
+      state.theme = state.theme === 'dark' ? 'light' : 'dark';
+      applyTheme();
+      saveState();
+      render();
+    }
+
+    function applyTheme() {
+      if (state.theme === 'dark') {
+        document.documentElement.classList.add('dark');
+      } else {
+        document.documentElement.classList.remove('dark');
+      }
+    }
+
+    function loginAsDemo() {
+      state.currentUserId = 'user_demo';
+      state.view = 'studio';
+      state.activeTab = 'chat';
+      saveState();
+      showToast('Signed in as Demo Account (Alex Rivera)', 'success');
+      render();
+    }
+
+    function logout() {
+      state.currentUserId = null;
+      state.view = 'landing';
+      state.widgetConfig.livePreviewEnabled = false;
+      saveState();
+      showToast('Signed out', 'info');
+      render();
+    }
+
+    function createNewConversation() {
+      const id = uid('conv');
+      state.conversations.unshift({
+        id,
+        title: 'New Conversation',
+        updatedAt: new Date().toISOString(),
+        messages: []
+      });
+      state.activeConversationId = id;
+      state.activeTab = 'chat';
+      state.mobileSidebarOpen = false;
+      saveState();
+      render();
+    }
+
+    function deleteConversation(convId) {
+      state.conversations = state.conversations.filter(c => c.id !== convId);
+      if (!state.conversations.length) {
+        createNewConversation();
+        return;
+      }
+      if (state.activeConversationId === convId) {
+        state.activeConversationId = state.conversations[0].id;
+      }
+      if (state.adminSelectedConvId === convId) {
+        state.adminSelectedConvId = state.conversations[0].id;
+      }
+      saveState();
+      showToast('Conversation deleted', 'info');
+      render();
+    }
+
+    async function sendChatMessage(rawText) {
+      const text = (rawText || '').trim();
+      if (!text || state.isStreaming) return;
+
+      const user = getCurrentUser();
+      const limits = getUserPlanLimits();
+      if (user && user.messagesUsed >= limits.messages) {
+        showToast(`Monthly limit reached (${limits.messages} msgs). Upgrade to Pro!`, 'warning');
+        openStripeCheckoutModal();
+        return;
+      }
+
+      let conv = getActiveConversation();
+      if (!conv) {
+        createNewConversation();
+        conv = getActiveConversation();
+      }
+
+      if (conv.messages.length === 0) {
+        conv.title = text.slice(0, 38) + (text.length > 38 ? '...' : '');
+      }
+
+      const historySnapshot = [...conv.messages];
+      conv.messages.push({
+        id: uid('msg'),
+        role: 'user',
+        content: text,
+        timestamp: new Date().toISOString()
+      });
+      conv.updatedAt = new Date().toISOString();
+
+      const ragChunks = state.agentConfig.ragEnabled
+        ? retrieveTopChunks(text, state.kbDocs, 3)
+        : [];
+
+      const assistantMsgId = uid('msg');
+      conv.messages.push({
+        id: assistantMsgId,
+        role: 'assistant',
+        content: '',
+        sources: [...new Set(ragChunks.map(c => c.docTitle))],
+        timestamp: new Date().toISOString()
+      });
+
+      if (user) user.messagesUsed += 1;
+      state.isStreaming = true;
+      saveState();
+      render();
+
+      const scroller = document.getElementById('chat-messages-scroll');
+      if (scroller) scroller.scrollTop = scroller.scrollHeight;
+
+      try {
+        const reply = await callLLM({
+          userMessage: text,
+          history: historySnapshot,
+          systemPrompt: state.agentConfig.systemPrompt,
+          temperature: state.agentConfig.temperature,
+          ragChunks
+        });
+        await streamTextIntoMessage(conv.id, assistantMsgId, reply);
+      } catch (err) {
+        const msg = conv.messages.find(m => m.id === assistantMsgId);
+        if (msg) msg.content = `**Error:** ${err.message}. Check your API key or network connection.`;
+        showToast(err.message, 'error');
+      } finally {
+        state.isStreaming = false;
+        conv.updatedAt = new Date().toISOString();
+        saveState();
+        render();
+        const sc = document.getElementById('chat-messages-scroll');
+        if (sc) sc.scrollTop = sc.scrollHeight;
+      }
+    }
+
+    function addKbDocument(title, content, sourceType = 'manual', sourceUrl = '') {
+      const limits = getUserPlanLimits();
+      if (state.kbDocs.length >= limits.kbDocs) {
+        showToast(`Plan limit reached (${limits.kbDocs} KB docs). Upgrade to Pro!`, 'warning');
+        openStripeCheckoutModal();
+        return false;
+      }
+      const cleanTitle = (title || 'Untitled Document').trim();
+      const cleanContent = (content || '').trim();
+      if (!cleanContent) {
+        showToast('Document content cannot be empty.', 'error');
+        return false;
+      }
+      const chunks = chunkDocument(cleanContent);
+      state.kbDocs.unshift({
+        id: uid('doc'),
+        title: cleanTitle,
+        sourceType,
+        sourceUrl,
+        content: cleanContent,
+        chunks,
+        createdAt: new Date().toISOString()
+      });
+      saveState();
+      showToast(`Indexed "${cleanTitle}" (${chunks.length} chunks)`, 'success');
+      render();
+      return true;
+    }
+
+    function deleteKbDocument(docId) {
+      state.kbDocs = state.kbDocs.filter(d => d.id !== docId);
+      saveState();
+      showToast('Document removed from Knowledge Base', 'info');
+      render();
+    }
+
+    function exportConversationsJson() {
+      const blob = new Blob([JSON.stringify(state.conversations, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `comeandbuild-conversations-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      showToast('Exported conversations JSON', 'success');
+    }
+
+    /*************************************************************************
+     * 8. VIEW RENDERERS
+     *************************************************************************/
+
+    function renderLandingView() {
+      return `
+        <div class="min-h-screen flex flex-col bg-slate-50 dark:bg-slate-950">
+          <!-- Top Navbar -->
+          <header class="sticky top-0 z-30 backdrop-blur-md bg-white/80 dark:bg-slate-950/80 border-b border-slate-200 dark:border-slate-800/80">
+            <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between">
+              <div class="flex items-center gap-2.5">
+                <div class="w-9 h-9 rounded-xl bg-gradient-to-br from-indigo-500 to-violet-600 flex items-center justify-center text-white font-extrabold shadow-lg shadow-indigo-500/25">CB</div>
+                <span class="font-extrabold text-lg tracking-tight">Come and Build</span>
+              </div>
+              <nav class="hidden md:flex items-center gap-7 text-sm font-medium text-slate-600 dark:text-slate-300">
+                <a href="#features" class="hover:text-indigo-500 transition">Features</a>
+                <a href="#pricing" class="hover:text-indigo-500 transition">Pricing</a>
+                <button type="button" id="nav-demo-btn" class="hover:text-indigo-500 transition">Live Demo</button>
+              </nav>
+              <div class="flex items-center gap-2.5">
+                <button type="button" id="theme-toggle-btn" class="p-2 rounded-xl border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-900 transition text-sm" title="Toggle Theme">
+                  ${state.theme === 'dark' ? '☀️' : '🌙'}
+                </button>
+                <button type="button" id="nav-signin-btn" class="px-3.5 py-2 rounded-xl text-sm font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-900 transition">Sign In</button>
+                <button type="button" id="nav-signup-btn" class="px-4 py-2 rounded-xl text-sm font-semibold bg-indigo-600 hover:bg-indigo-500 text-white shadow-md shadow-indigo-500/25 transition">Start Free</button>
+              </div>
+            </div>
+          </header>
+
+          <!-- Hero Section -->
+          <section class="relative overflow-hidden pt-16 pb-20 sm:pt-24 sm:pb-28 px-4">
+            <div class="max-w-5xl mx-auto text-center">
+              <span class="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full text-xs font-semibold bg-indigo-500/10 text-indigo-600 dark:text-indigo-300 border border-indigo-500/20 mb-6">
+                <span class="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
+                Built for Agencies, Teams & Indie Founders
+              </span>
+              <h1 class="text-4xl sm:text-6xl font-extrabold tracking-tight leading-tight mb-6">
+                Design, Train & Deploy <br class="hidden sm:inline" />
+                <span class="bg-gradient-to-r from-indigo-500 via-violet-500 to-fuchsia-500 bg-clip-text text-transparent">AI Agents in Minutes</span>
+              </h1>
+              <p class="text-base sm:text-xl text-slate-600 dark:text-slate-400 max-w-2xl mx-auto mb-10 leading-relaxed">
+                Your lean, revenue-ready AI agent studio. Edit system prompts, upload docs for instant RAG retrieval, embed custom chat widgets on client sites, and manage plans with Stripe billing.
+              </p>
+              <div class="flex flex-col sm:flex-row items-center justify-center gap-3.5">
+                <button type="button" id="hero-demo-btn" class="w-full sm:w-auto px-7 py-3.5 rounded-2xl bg-indigo-600 hover:bg-indigo-500 text-white font-semibold text-base shadow-xl shadow-indigo-500/30 transition">
+                  Launch Interactive Demo →
+                </button>
+                <button type="button" id="hero-signup-btn" class="w-full sm:w-auto px-7 py-3.5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-indigo-500/50 font-semibold text-base transition">
+                  Create Free Account
+                </button>
+              </div>
+            </div>
+          </section>
+
+          <!-- Features Grid -->
+          <section id="features" class="py-16 px-4 border-t border-slate-200 dark:border-slate-800/80 bg-white/50 dark:bg-slate-900/30">
+            <div class="max-w-6xl mx-auto">
+              <div class="text-center mb-12">
+                <h2 class="text-2xl sm:text-3xl font-extrabold mb-3">Everything You Need to Ship & Charge</h2>
+                <p class="text-slate-600 dark:text-slate-400 text-sm sm:text-base">Zero bloat. All the core primitives that power $25k/mo AI chatbot platforms.</p>
+              </div>
+              <div class="grid grid-cols-1 md:grid-cols-3 gap-6">
+                ${[
+                  { icon: '⚡', title: 'Streaming Prompt Studio', desc: 'Live-edit system prompts, tune temperature, save reusable templates, and test multi-turn conversations.' },
+                  { icon: '📚', title: 'Built-in RAG Knowledge Base', desc: 'Upload .txt, .md, .csv, .json files or URLs. Automatic chunking & TF-IDF cosine retrieval with source citations.' },
+                  { icon: '🧩', title: 'Embeddable Website Widget', desc: 'Customize colors, greeting, and position with a live interactive preview and 1-click copyable embed script.' },
+                  { icon: '💬', title: 'Multi-Conversation History', desc: 'Organize, search, and revisit every chat thread across client projects with persistent storage.' },
+                  { icon: '📊', title: 'Admin & Usage Inspector', desc: 'Audit full conversation transcripts, track message quotas per plan, and export logs to JSON.' },
+                  { icon: '💳', title: 'Stripe Test Mode Ready', desc: 'Pre-wired Free vs. Pro tier enforcement and an interactive Stripe test checkout modal out of the box.' }
+                ].map(f => `
+                  <div class="p-6 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-indigo-500/40 transition shadow-sm">
+                    <div class="w-11 h-11 rounded-xl bg-indigo-500/10 flex items-center justify-center text-xl mb-4">${f.icon}</div>
+                    <h3 class="font-bold text-base mb-2">${f.title}</h3>
+                    <p class="text-sm text-slate-600 dark:text-slate-400 leading-relaxed">${f.desc}</p>
+                  </div>
+                `).join('')}
+              </div>
+            </div>
+          </section>
+
+          <!-- Pricing Section -->
+          <section id="pricing" class="py-20 px-4">
+            <div class="max-w-4xl mx-auto">
+              <div class="text-center mb-12">
+                <h2 class="text-2xl sm:text-3xl font-extrabold mb-3">Simple, Predictable Pricing</h2>
+                <p class="text-slate-600 dark:text-slate-400 text-sm sm:text-base">Start free, upgrade when your agents go live.</p>
+              </div>
+              <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
+                <!-- Free Card -->
+                <div class="p-8 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex flex-col justify-between">
+                  <div>
+                    <h3 class="font-bold text-lg mb-1">Free Starter</h3>
+                    <p class="text-xs text-slate-500 dark:text-slate-400 mb-5">Great for prototyping & testing prompts</p>
+                    <div class="text-4xl font-extrabold mb-6">$0<span class="text-sm font-normal text-slate-500">/mo</span></div>
+                    <ul class="space-y-3 text-sm text-slate-600 dark:text-slate-300 mb-8">
+                      <li>✓ 20 AI messages / month</li>
+                      <li>✓ Up to 3 Knowledge Base documents</li>
+                      <li>✓ Saved prompt templates</li>
+                      <li>✓ Embeddable chat widget</li>
+                    </ul>
+                  </div>
+                  <button type="button" class="landing-start-btn w-full py-3 rounded-xl border border-slate-300 dark:border-slate-700 hover:border-indigo-500 font-semibold text-sm transition">Get Started Free</button>
+                </div>
+
+                <!-- Pro Card -->
+                <div class="p-8 rounded-3xl bg-gradient-to-b from-indigo-600 to-violet-700 text-white shadow-2xl shadow-indigo-500/25 flex flex-col justify-between relative">
+                  <span class="absolute top-5 right-5 px-2.5 py-1 rounded-full text-[11px] font-bold bg-white/20 backdrop-blur-sm">MOST POPULAR</span>
+                  <div>
+                    <h3 class="font-bold text-lg mb-1">Pro Agency</h3>
+                    <p class="text-xs text-indigo-100 mb-5">For teams deploying client-facing agents</p>
+                    <div class="text-4xl font-extrabold mb-6">$29<span class="text-sm font-normal text-indigo-200">/mo</span></div>
+                    <ul class="space-y-3 text-sm text-indigo-50 mb-8">
+                      <li>✓ 2,000 AI messages / month</li>
+                      <li>✓ Up to 50 Knowledge Base documents</li>
+                      <li>✓ White-label widget branding</li>
+                      <li>✓ Full Admin transcript inspector & JSON export</li>
+                    </ul>
+                  </div>
+                  <button type="button" class="landing-pro-btn w-full py-3 rounded-xl bg-white text-indigo-700 hover:bg-indigo-50 font-bold text-sm transition">Try Pro in Demo</button>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <footer class="mt-auto py-8 px-4 border-t border-slate-200 dark:border-slate-800 text-center text-xs text-slate-500 dark:text-slate-400">
+            © ${new Date().getFullYear()} Come and Build Studio • Built for fast AI agent deployment.
+          </footer>
+        </div>
+      `;
+    }
+
+    function renderAuthView() {
+      const isSignup = state.authMode === 'signup';
+      return `
+        <div class="min-h-screen flex items-center justify-center px-4 py-12 bg-slate-50 dark:bg-slate-950">
+          <div class="w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl shadow-2xl p-8">
+            <div class="flex items-center justify-between mb-6">
+              <button type="button" id="auth-back-btn" class="text-xs font-medium text-slate-500 hover:text-indigo-500 transition">← Back to home</button>
+              <div class="w-9 h-9 rounded-xl bg-gradient-to-br from-indigo-500 to-violet-600 flex items-center justify-center text-white font-extrabold">CB</div>
+            </div>
+
+            <h2 class="text-2xl font-extrabold mb-1">${isSignup ? 'Create your workspace' : 'Welcome back'}</h2>
+            <p class="text-sm text-slate-500 dark:text-slate-400 mb-6">${isSignup ? 'Start building and deploying AI agents in seconds.' : 'Sign in to access your AI agent studio.'}</p>
+
+            <form id="auth-form" class="space-y-4">
+              ${isSignup ? `
+                <div>
+                  <label class="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">Full Name</label>
+                  <input id="auth-name" type="text" required placeholder="Alex Rivera" class="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+                </div>
+              ` : ''}
+              <div>
+                <label class="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">Email Address</label>
+                <input id="auth-email" type="email" required placeholder="you@agency.com" value="${isSignup ? '' : 'demo@comeandbuild.io'}" class="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+              </div>
+              <div>
+                <label class="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">Password</label>
+                <input id="auth-password" type="password" required minlength="6" placeholder="••••••••" value="${isSignup ? '' : 'password123'}" class="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+              </div>
+
+              <button type="submit" class="w-full py-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-semibold text-sm shadow-lg shadow-indigo-500/25 transition">
+                ${isSignup ? 'Create Free Account' : 'Sign In'}
+              </button>
+            </form>
+
+            <div class="my-5 flex items-center gap-3">
+              <div class="h-px flex-1 bg-slate-200 dark:bg-slate-800"></div>
+              <span class="text-xs text-slate-400">or</span>
+              <div class="h-px flex-1 bg-slate-200 dark:bg-slate-800"></div>
+            </div>
+
+            <button type="button" id="auth-demo-btn" class="w-full py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-sm font-semibold transition">
+              ⚡ 1-Click Demo Account
+            </button>
+
+            <p class="mt-6 text-center text-xs text-slate-500 dark:text-slate-400">
+              ${isSignup ? 'Already have an account?' : "Don't have an account?"}
+              <button type="button" id="auth-switch-btn" class="text-indigo-500 font-semibold hover:underline ml-1">
+                ${isSignup ? 'Sign In' : 'Sign Up'}
+              </button>
+            </p>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderStudioView() {
+      const user = getCurrentUser();
+      const limits = getUserPlanLimits();
+      const usagePct = Math.min(100, Math.round(((user?.messagesUsed || 0) / limits.messages) * 100));
+
+      const filteredConvs = state.conversations.filter(c =>
+        c.title.toLowerCase().includes((state.convSearch || '').toLowerCase())
+      );
+
+      const navItems = [
+        { id: 'chat', icon: '💬', label: 'Chat Studio' },
+        { id: 'kb', icon: '📚', label: 'Knowledge Base', badge: state.kbDocs.length },
+        { id: 'widget', icon: '🧩', label: 'Widget & Share' },
+        { id: 'admin', icon: '📊', label: 'Admin & Logs' },
+        { id: 'billing', icon: '💳', label: 'Billing & Plan' },
+        { id: 'docs', icon: '🚀', label: 'Setup & Deploy' }
+      ];
+
+      return `
+        <div class="h-screen flex overflow-hidden bg-slate-50 dark:bg-slate-950">
+          <!-- Mobile Backdrop -->
+          ${state.mobileSidebarOpen ? `<div id="mobile-sidebar-backdrop" class="fixed inset-0 z-30 bg-slate-950/60 lg:hidden"></div>` : ''}
+
+          <!-- Left Sidebar -->
+          <aside class="${state.mobileSidebarOpen ? 'translate-x-0' : '-translate-x-full'} lg:translate-x-0 fixed lg:static inset-y-0 left-0 z-40 w-64 flex flex-col bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 transition-transform duration-200">
+            <!-- Brand Header -->
+            <div class="h-14 px-4 flex items-center justify-between border-b border-slate-200 dark:border-slate-800 shrink-0">
+              <div class="flex items-center gap-2.5">
+                <div class="w-8 h-8 rounded-xl bg-gradient-to-br from-indigo-500 to-violet-600 flex items-center justify-center text-white font-extrabold text-xs">CB</div>
+                <span class="font-extrabold text-sm tracking-tight">Come and Build</span>
+              </div>
+              <span class="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${user?.plan === 'pro' ? 'bg-indigo-500/20 text-indigo-400' : 'bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-300'}">
+                ${limits.name}
+              </span>
+            </div>
+
+            <!-- Main Nav -->
+            <nav class="p-3 space-y-1 shrink-0">
+              ${navItems.map(item => `
+                <button type="button" data-tab="${item.id}" class="nav-tab-btn w-full flex items-center justify-between px-3 py-2 rounded-xl text-sm font-medium transition ${state.activeTab === item.id ? 'bg-indigo-600 text-white shadow-sm' : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'}">
+                  <span class="flex items-center gap-2.5"><span>${item.icon}</span><span>${item.label}</span></span>
+                  ${item.badge !== undefined ? `<span class="text-[11px] px-1.5 py-0.5 rounded-md ${state.activeTab === item.id ? 'bg-white/20 text-white' : 'bg-slate-200 dark:bg-slate-800'}">${item.badge}</span>` : ''}
+                </button>
+              `).join('')}
+            </nav>
+
+            <!-- Conversations List -->
+            <div class="flex-1 flex flex-col min-h-0 border-t border-slate-200 dark:border-slate-800 pt-3 px-3">
+              <div class="flex items-center justify-between mb-2">
+                <span class="text-[11px] font-bold uppercase tracking-wider text-slate-400">Conversations</span>
+                <button type="button" id="new-chat-btn" class="text-xs font-semibold text-indigo-500 hover:text-indigo-400">+ New</button>
+              </div>
+              <input id="conv-search-input" type="text" value="${escapeHtml(state.convSearch)}" placeholder="Search chats..." class="w-full px-2.5 py-1.5 mb-2 rounded-lg bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs focus:outline-none focus:ring-1 focus:ring-indigo-500" />
+              <div class="flex-1 overflow-y-auto space-y-1 pb-2">
+                ${filteredConvs.map(c => `
+                  <div class="group flex items-center justify-between px-2.5 py-2 rounded-xl text-xs cursor-pointer transition ${c.id === state.activeConversationId && state.activeTab === 'chat' ? 'bg-indigo-500/15 text-indigo-600 dark:text-indigo-300 font-semibold' : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800/70'}">
+                    <button type="button" data-select-conv="${c.id}" class="select-conv-btn flex-1 text-left truncate pr-2">${escapeHtml(c.title)}</button>
+                    <button type="button" data-delete-conv="${c.id}" class="delete-conv-btn opacity-0 group-hover:opacity-100 text-slate-400 hover:text-rose-500 transition px-1" title="Delete">✕</button>
+                  </div>
+                `).join('')}
+              </div>
+            </div>
+
+            <!-- Usage Quota & User Footer -->
+            <div class="p-3 border-t border-slate-200 dark:border-slate-800 space-y-3 shrink-0">
+              <div class="p-2.5 rounded-xl bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                <div class="flex items-center justify-between text-[11px] mb-1">
+                  <span class="text-slate-500 dark:text-slate-400">Monthly Messages</span>
+                  <span class="font-semibold">${user?.messagesUsed || 0} / ${limits.messages}</span>
+                </div>
+                <div class="w-full h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                  <div class="h-full rounded-full ${usagePct > 85 ? 'bg-rose-500' : 'bg-indigo-500'}" style="width: ${usagePct}%"></div>
+                </div>
+              </div>
+              <div class="flex items-center justify-between">
+                <div class="min-w-0">
+                  <p class="text-xs font-semibold truncate">${escapeHtml(user?.name || 'Guest')}</p>
+                  <p class="text-[11px] text-slate-500 truncate">${escapeHtml(user?.email || '')}</p>
+                </div>
+                <div class="flex items-center gap-1">
+                  <button type="button" id="studio-theme-btn" class="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-xs" title="Toggle Theme">${state.theme === 'dark' ? '☀️' : '🌙'}</button>
+                  <button type="button" id="studio-logout-btn" class="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-xs text-rose-500" title="Sign Out">⏻</button>
+                </div>
+              </div>
+            </div>
+          </aside>
+
+          <!-- Main Content Area -->
+          <main class="flex-1 flex flex-col min-w-0 overflow-hidden">
+            <!-- Mobile Header Bar -->
+            <div class="lg:hidden h-14 px-4 flex items-center justify-between bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 shrink-0">
+              <button type="button" id="mobile-menu-btn" class="p-2 rounded-xl border border-slate-200 dark:border-slate-800 text-sm">☰</button>
+              <span class="font-bold text-sm">Come and Build</span>
+              <button type="button" id="mobile-new-chat-btn" class="px-2.5 py-1 rounded-lg bg-indigo-600 text-white text-xs font-semibold">+ Chat</button>
+            </div>
+
+            ${state.activeTab === 'chat' ? renderChatTab() : ''}
+            ${state.activeTab === 'kb' ? renderKbTab() : ''}
+            ${state.activeTab === 'widget' ? renderWidgetTab() : ''}
+            ${state.activeTab === 'admin' ? renderAdminTab() : ''}
+            ${state.activeTab === 'billing' ? renderBillingTab() : ''}
+            ${state.activeTab === 'docs' ? renderDocsTab() : ''}
+          </main>
+        </div>
+      `;
+    }
+
+    function renderChatTab() {
+      const conv = getActiveConversation();
+      return `
+        <div class="flex-1 flex min-h-0 overflow-hidden">
+          <!-- Center Chat Pane -->
+          <div class="flex-1 flex flex-col min-w-0">
+            <!-- Chat Top Bar -->
+            <div class="h-14 px-4 sm:px-6 flex items-center justify-between border-b border-slate-200 dark:border-slate-800 bg-white/70 dark:bg-slate-900/50 shrink-0">
+              <div class="flex items-center gap-2.5 min-w-0">
+                <h2 class="font-bold text-sm truncate">${escapeHtml(conv?.title || 'Chat Studio')}</h2>
+                <span class="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-mono bg-indigo-500/10 text-indigo-500 border border-indigo-500/20">
+                  ${GEMINI_MODEL}
+                </span>
+                ${state.agentConfig.ragEnabled ? `<span class="hidden md:inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] bg-emerald-500/10 text-emerald-500 border border-emerald-500/20">RAG Active (${state.kbDocs.length})</span>` : ''}
+              </div>
+              <div class="flex items-center gap-2">
+                <button type="button" id="toggle-config-btn" class="px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold transition">
+                  ⚙ Agent Config
+                </button>
+              </div>
+            </div>
+
+            <!-- Messages Stream -->
+            <div id="chat-messages-scroll" class="flex-1 overflow-y-auto p-4 sm:p-6 space-y-5">
+              ${(!conv || conv.messages.length === 0) ? `
+                <div class="h-full flex flex-col items-center justify-center text-center max-w-md mx-auto py-12">
+                  <div class="w-14 h-14 rounded-2xl bg-indigo-500/15 text-indigo-500 flex items-center justify-center text-2xl mb-4">🤖</div>
+                  <h3 class="text-lg font-bold mb-2">Test ${escapeHtml(state.agentConfig.name)}</h3>
+                  <p class="text-sm text-slate-500 dark:text-slate-400 mb-6">Your agent is wired to your System Prompt and ${state.kbDocs.length} Knowledge Base docs.</p>
+                  <div class="grid grid-cols-1 gap-2 w-full">
+                    ${[
+                      'What is included in the Pro plan?',
+                      'How do I embed the chat widget on my site?',
+                      'Write a 3-sentence onboarding welcome message.'
+                    ].map(q => `
+                      <button type="button" data-quick-prompt="${escapeHtml(q)}" class="quick-prompt-btn text-left px-4 py-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-indigo-500 text-xs font-medium transition">
+                        "${q}"
+                      </button>
+                    `).join('')}
+                  </div>
+                </div>
+              ` : conv.messages.map(m => `
+                <div class="flex gap-3 ${m.role === 'user' ? 'justify-end' : 'justify-start'}">
+                  ${m.role === 'assistant' ? `<div class="w-8 h-8 rounded-xl bg-indigo-600 text-white flex items-center justify-center text-xs font-bold shrink-0 mt-0.5">AI</div>` : ''}
+                  <div class="max-w-[85%] sm:max-w-[75%] rounded-2xl px-4 py-3 text-sm leading-relaxed ${m.role === 'user' ? 'bg-indigo-600 text-white rounded-br-sm' : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-bl-sm'}">
+                    <div id="msg-content-${m.id}" class="md-content">${m.content ? renderMarkdown(m.content) : '<span class="text-slate-400 text-xs">Thinking...</span>'}</div>
+                    ${m.sources && m.sources.length ? `
+                      <div class="mt-2.5 pt-2 border-t border-slate-200/60 dark:border-slate-800 flex flex-wrap gap-1.5">
+                        <span class="text-[10px] uppercase tracking-wider text-slate-400 font-semibold self-center">Sources:</span>
+                        ${m.sources.map(s => `<span class="px-2 py-0.5 rounded-md bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 text-[11px] font-medium">📄 ${escapeHtml(s)}</span>`).join('')}
+                      </div>
+                    ` : ''}
+                  </div>
+                </div>
+              `).join('')}
+            </div>
+
+            <!-- Composer -->
+            <form id="chat-composer-form" class="p-3 sm:p-4 border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 shrink-0">
+              <div class="max-w-4xl mx-auto flex items-end gap-2">
+                <textarea id="chat-input" rows="1" placeholder="Message your AI agent... (Enter to send, Shift+Enter for newline)" class="flex-1 resize-none px-4 py-3 rounded-2xl bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 max-h-36"></textarea>
+                <button type="submit" ${state.isStreaming ? 'disabled' : ''} class="px-5 py-3 rounded-2xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-semibold text-sm transition shrink-0">
+                  ${state.isStreaming ? '...' : 'Send'}
+                </button>
+              </div>
+            </form>
+          </div>
+
+          <!-- Collapsible Agent Config & Saved Prompts Panel -->
+          ${state.configPanelOpen ? `
+            <aside class="hidden md:flex w-80 flex-col border-l border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-y-auto p-4 space-y-5 shrink-0">
+              <div>
+                <h3 class="text-xs font-bold uppercase tracking-wider text-slate-400 mb-3">Agent Configuration</h3>
+                <div class="space-y-3">
+                  <div>
+                    <label class="block text-xs font-medium mb-1">Agent Name</label>
+                    <input id="cfg-agent-name" type="text" value="${escapeHtml(state.agentConfig.name)}" class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs focus:outline-none focus:ring-1 focus:ring-indigo-500" />
+                  </div>
+                  <div>
+                    <div class="flex items-center justify-between mb-1">
+                      <label class="text-xs font-medium">System Prompt</label>
+                      <button type="button" id="save-current-prompt-btn" class="text-[11px] font-semibold text-indigo-500 hover:underline">+ Save Template</button>
+                    </div>
+                    <textarea id="cfg-system-prompt" rows="5" class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs leading-relaxed focus:outline-none focus:ring-1 focus:ring-indigo-500">${escapeHtml(state.agentConfig.systemPrompt)}</textarea>
+                  </div>
+                  <div>
+                    <div class="flex items-center justify-between text-xs mb-1">
+                      <span class="font-medium">Temperature</span>
+                      <span id="cfg-temp-val" class="font-mono text-indigo-500">${state.agentConfig.temperature}</span>
+                    </div>
+                    <input id="cfg-temperature" type="range" min="0" max="1.5" step="0.1" value="${state.agentConfig.temperature}" class="w-full accent-indigo-600" />
+                  </div>
+                  <label class="flex items-center justify-between p-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 cursor-pointer">
+                    <span class="text-xs font-medium">Use Knowledge Base (RAG)</span>
+                    <input id="cfg-rag-toggle" type="checkbox" ${state.agentConfig.ragEnabled ? 'checked' : ''} class="w-4 h-4 accent-indigo-600 rounded" />
+                  </label>
+                  <div>
+                    <label class="block text-xs font-medium mb-1">Gemini API Key <span class="text-slate-400 font-normal">(optional local override)</span></label>
+                    <input id="cfg-api-key" type="password" value="${escapeHtml(state.customApiKey)}" placeholder="AIza... (blank = Demo Mode)" class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs font-mono focus:outline-none focus:ring-1 focus:ring-indigo-500" />
+                  </div>
+                </div>
+              </div>
+
+              <!-- Saved Prompts Library -->
+              <div class="pt-4 border-t border-slate-200 dark:border-slate-800">
+                <div class="flex items-center justify-between mb-3">
+                  <h3 class="text-xs font-bold uppercase tracking-wider text-slate-400">Saved Prompts</h3>
+                  <span class="text-[11px] text-slate-400">${state.savedPrompts.length}</span>
+                </div>
+                <div class="space-y-2">
+                  ${state.savedPrompts.map(p => `
+                    <div class="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                      <div class="flex items-center justify-between mb-1">
+                        <span class="text-xs font-semibold truncate">${escapeHtml(p.name)}</span>
+                        <span class="text-[10px] px-1.5 py-0.5 rounded bg-indigo-500/10 text-indigo-500">${escapeHtml(p.category)}</span>
+                      </div>
+                      <p class="text-[11px] text-slate-500 dark:text-slate-400 line-clamp-2 mb-2">${escapeHtml(p.prompt)}</p>
+                      <div class="flex items-center justify-between">
+                        <button type="button" data-apply-prompt="${p.id}" class="apply-prompt-btn text-[11px] font-semibold text-indigo-500 hover:underline">Apply Prompt</button>
+                        <button type="button" data-delete-prompt="${p.id}" class="delete-prompt-btn text-[11px] text-slate-400 hover:text-rose-500">Delete</button>
+                      </div>
+                    </div>
+                  `).join('')}
+                </div>
+              </div>
+            </aside>
+          ` : ''}
+        </div>
+      `;
+    }
+
+    function renderKbTab() {
+      const limits = getUserPlanLimits();
+      return `
+        <div class="flex-1 overflow-y-auto p-4 sm:p-8">
+          <div class="max-w-5xl mx-auto space-y-6">
+            <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h1 class="text-2xl font-extrabold">Knowledge Base (RAG)</h1>
+                <p class="text-sm text-slate-500 dark:text-slate-400">Upload documents or paste text/URLs. Chunks are indexed in-browser for instant semantic retrieval.</p>
+              </div>
+              <span class="self-start px-3 py-1.5 rounded-xl bg-indigo-500/10 text-indigo-500 text-xs font-bold border border-indigo-500/20">
+                ${state.kbDocs.length} / ${limits.kbDocs} Documents Used
+              </span>
+            </div>
+
+            <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+              <!-- Add Document Form -->
+              <div class="p-6 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4">
+                <h2 class="font-bold text-base">Add Knowledge Source</h2>
+                <div>
+                  <label class="block text-xs font-medium mb-1.5">Upload File (.txt, .md, .json, .csv)</label>
+                  <input id="kb-file-input" type="file" accept=".txt,.md,.json,.csv" class="block w-full text-xs text-slate-500 file:mr-3 file:py-2 file:px-4 file:rounded-xl file:border-0 file:text-xs file:font-semibold file:bg-indigo-600 file:text-white hover:file:bg-indigo-500 cursor-pointer" />
+                </div>
+                <div class="flex items-center gap-2 text-xs text-slate-400">
+                  <div class="h-px flex-1 bg-slate-200 dark:bg-slate-800"></div><span>or paste manually</span><div class="h-px flex-1 bg-slate-200 dark:bg-slate-800"></div>
+                </div>
+                <form id="kb-manual-form" class="space-y-3">
+                  <input id="kb-title" type="text" required placeholder="Document Title (e.g., Refund Policy)" class="w-full px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+                  <input id="kb-url" type="url" placeholder="Source URL (optional, e.g., https://docs.site.com)" class="w-full px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+                  <textarea id="kb-content" rows="5" required placeholder="Paste documentation, FAQs, or product specs here..." class="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"></textarea>
+                  <button type="submit" class="w-full py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-semibold text-sm transition">
+                    Chunk & Index Document
+                  </button>
+                </form>
+              </div>
+
+              <!-- Test Retrieval Sandbox -->
+              <div class="p-6 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex flex-col">
+                <h2 class="font-bold text-base mb-1">Test RAG Retrieval</h2>
+                <p class="text-xs text-slate-500 dark:text-slate-400 mb-4">Preview which chunks get injected into your LLM prompt.</p>
+                <form id="kb-test-form" class="flex gap-2 mb-4">
+                  <input id="kb-test-query" type="text" value="${escapeHtml(state.kbSearchQuery)}" placeholder="e.g., What is the refund policy?" class="flex-1 px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+                  <button type="submit" class="px-4 py-2 rounded-xl bg-slate-900 dark:bg-indigo-600 text-white text-xs font-semibold">Search</button>
+                </form>
+                <div class="flex-1 overflow-y-auto space-y-2.5">
+                  ${state.kbSearchResults === null ? `
+                    <div class="text-xs text-slate-400 text-center py-10">Run a test query to inspect TF-IDF cosine similarity matches.</div>
+                  ` : state.kbSearchResults.length === 0 ? `
+                    <div class="text-xs text-amber-500 text-center py-10">No relevant chunks found above threshold.</div>
+                  ` : state.kbSearchResults.map(r => `
+                    <div class="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs">
+                      <div class="flex items-center justify-between mb-1">
+                        <span class="font-bold text-indigo-500">📄 ${escapeHtml(r.docTitle)}</span>
+                        <span class="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-500 font-mono text-[10px]">${Math.round(r.score * 100)}% match</span>
+                      </div>
+                      <p class="text-slate-600 dark:text-slate-300 leading-relaxed">${escapeHtml(r.text)}</p>
+                    </div>
+                  `).join('')}
+                </div>
+              </div>
+            </div>
+
+            <!-- Indexed Documents List -->
+            <div class="p-6 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+              <h2 class="font-bold text-base mb-4">Indexed Documents (${state.kbDocs.length})</h2>
+              <div class="divide-y divide-slate-200 dark:divide-slate-800">
+                ${state.kbDocs.length === 0 ? `<p class="text-sm text-slate-500 py-4">No documents yet. Add one above to enable RAG.</p>` : state.kbDocs.map(doc => `
+                  <div class="py-3.5 flex items-center justify-between gap-4">
+                    <div class="min-w-0">
+                      <div class="flex items-center gap-2">
+                        <span class="font-semibold text-sm truncate">${escapeHtml(doc.title)}</span>
+                        <span class="px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 text-[10px] uppercase font-semibold text-slate-500">${doc.sourceType}</span>
+                      </div>
+                      <p class="text-xs text-slate-500 dark:text-slate-400 mt-0.5">${doc.chunks.length} chunks • ${doc.content.length.toLocaleString()} chars ${doc.sourceUrl ? `• ${escapeHtml(doc.sourceUrl)}` : ''}</p>
+                    </div>
+                    <button type="button" data-delete-doc="${doc.id}" class="delete-doc-btn px-3 py-1.5 rounded-lg text-xs font-medium text-rose-500 hover:bg-rose-500/10 transition shrink-0">Delete</button>
+                  </div>
+                `).join('')}
+              </div>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderWidgetTab() {
+      const w = state.widgetConfig;
+      const embedSnippet = `<script src="https://cdn.comeandbuild.io/widget.js" data-agent-id="${getCurrentUser()?.id || 'demo'}" data-name="${escapeHtml(w.agentName)}" data-color="${w.accentColor}" data-position="${w.position}" async><\/script>`;
+
+      return `
+        <div class="flex-1 overflow-y-auto p-4 sm:p-8">
+          <div class="max-w-5xl mx-auto space-y-6">
+            <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h1 class="text-2xl font-extrabold">Widget & Share</h1>
+                <p class="text-sm text-slate-500 dark:text-slate-400">Customize your embeddable chat widget and copy the snippet onto any website.</p>
+              </div>
+              <label class="inline-flex items-center gap-2.5 px-4 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 cursor-pointer">
+                <span class="text-xs font-semibold">Show Floating Widget on Page</span>
+                <input id="widget-live-toggle" type="checkbox" ${w.livePreviewEnabled ? 'checked' : ''} class="w-4 h-4 accent-indigo-600" />
+              </label>
+            </div>
+
+            <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+              <!-- Widget Customizer -->
+              <div class="p-6 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4">
+                <h2 class="font-bold text-base">Appearance & Copy</h2>
+                <div>
+                  <label class="block text-xs font-medium mb-1">Display Name</label>
+                  <input id="w-name" type="text" value="${escapeHtml(w.agentName)}" class="w-full px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-sm" />
+                </div>
+                <div>
+                  <label class="block text-xs font-medium mb-1">Subtitle</label>
+                  <input id="w-subtitle" type="text" value="${escapeHtml(w.subtitle)}" class="w-full px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-sm" />
+                </div>
+                <div>
+                  <label class="block text-xs font-medium mb-1">Welcome Message</label>
+                  <textarea id="w-welcome" rows="2" class="w-full px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-sm">${escapeHtml(w.welcomeMessage)}</textarea>
+                </div>
+                <div class="grid grid-cols-2 gap-3">
+                  <div>
+                    <label class="block text-xs font-medium mb-1">Accent Color</label>
+                    <div class="flex items-center gap-2">
+                      ${['#6366f1', '#0ea5e9', '#10b981', '#f43f5e', '#f59e0b'].map(hex => `
+                        <button type="button" data-widget-color="${hex}" class="widget-color-btn w-7 h-7 rounded-full border-2 ${w.accentColor === hex ? 'border-white ring-2 ring-indigo-500' : 'border-transparent'}" style="background:${hex}"></button>
+                      `).join('')}
+                    </div>
+                  </div>
+                  <div>
+                    <label class="block text-xs font-medium mb-1">Screen Position</label>
+                    <select id="w-position" class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-sm">
+                      <option value="bottom-right" ${w.position === 'bottom-right' ? 'selected' : ''}>Bottom Right</option>
+                      <option value="bottom-left" ${w.position === 'bottom-left' ? 'selected' : ''}>Bottom Left</option>
+                    </select>
+                  </div>
+                </div>
+
+                <!-- Embed Code Box -->
+                <div class="pt-3 border-t border-slate-200 dark:border-slate-800">
+                  <div class="flex items-center justify-between mb-1.5">
+                    <span class="text-xs font-bold">Embed Script</span>
+                    <button type="button" id="copy-embed-btn" class="text-xs font-semibold text-indigo-500 hover:underline">Copy Code</button>
+                  </div>
+                  <pre class="p-3 rounded-xl bg-slate-950 text-indigo-200 text-[11px] font-mono overflow-x-auto border border-slate-800"><code>${escapeHtml(embedSnippet)}</code></pre>
+                </div>
+              </div>
+
+              <!-- Static Interactive Widget Preview Card -->
+              <div class="p-6 rounded-2xl bg-slate-100 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800 flex items-center justify-center">
+                <div class="w-full max-w-sm rounded-3xl bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden flex flex-col h-[430px]">
+                  <div class="px-5 py-4 text-white flex items-center gap-3" style="background: ${w.accentColor}">
+                    <div class="w-9 h-9 rounded-full bg-white/20 flex items-center justify-center font-bold text-sm">AI</div>
+                    <div>
+                      <p class="font-bold text-sm">${escapeHtml(w.agentName)}</p>
+                      <p class="text-[11px] opacity-90">${escapeHtml(w.subtitle)}</p>
+                    </div>
+                  </div>
+                  <div class="flex-1 p-4 overflow-y-auto space-y-3 text-xs">
+                    ${w.widgetMessages.map(m => `
+                      <div class="flex ${m.role === 'user' ? 'justify-end' : 'justify-start'}">
+                        <div class="max-w-[82%] px-3.5 py-2.5 rounded-2xl ${m.role === 'user' ? 'text-white' : 'bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800'}" style="${m.role === 'user' ? `background:${w.accentColor}` : ''}">
+                          ${escapeHtml(m.content)}
+                        </div>
+                      </div>
+                    `).join('')}
+                  </div>
+                  <form id="widget-preview-form" class="p-3 border-t border-slate-200 dark:border-slate-800 flex gap-2">
+                    <input id="widget-preview-input" type="text" placeholder="Test the widget..." class="flex-1 px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-900 text-xs focus:outline-none" />
+                    <button type="submit" class="px-3.5 py-2 rounded-xl text-white text-xs font-semibold" style="background:${w.accentColor}">Send</button>
+                  </form>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderAdminTab() {
+      const totalMsgs = state.conversations.reduce((sum, c) => sum + c.messages.length, 0);
+      const selectedConv = state.conversations.find(c => c.id === state.adminSelectedConvId) || state.conversations[0];
+      const filtered = state.conversations.filter(c =>
+        c.title.toLowerCase().includes((state.adminSearch || '').toLowerCase())
+      );
+
+      return `
+        <div class="flex-1 overflow-y-auto p-4 sm:p-8">
+          <div class="max-w-6xl mx-auto space-y-6">
+            <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h1 class="text-2xl font-extrabold">Admin & Conversation Logs</h1>
+                <p class="text-sm text-slate-500 dark:text-slate-400">Audit user transcripts, inspect RAG citations, and export conversation data.</p>
+              </div>
+              <button type="button" id="export-json-btn" class="self-start px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold transition">
+                ⬇ Export All JSON
+              </button>
+            </div>
+
+            <!-- KPI Cards -->
+            <div class="grid grid-cols-2 lg:grid-cols-4 gap-4">
+              ${[
+                { label: 'Conversations', val: state.conversations.length },
+                { label: 'Total Messages', val: totalMsgs },
+                { label: 'KB Documents', val: state.kbDocs.length },
+                { label: 'Active Plan', val: getUserPlanLimits().name }
+              ].map(k => `
+                <div class="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                  <p class="text-xs text-slate-500 dark:text-slate-400 mb-1">${k.label}</p>
+                  <p class="text-2xl font-extrabold">${k.val}</p>
+                </div>
+              `).join('')}
+            </div>
+
+            <!-- Transcript Inspector -->
+            <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
+              <div class="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3">
+                <input id="admin-search-input" type="text" value="${escapeHtml(state.adminSearch)}" placeholder="Filter transcripts..." class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs" />
+                <div class="space-y-1.5 max-h-[420px] overflow-y-auto">
+                  ${filtered.map(c => `
+                    <button type="button" data-admin-conv="${c.id}" class="admin-conv-btn w-full text-left p-3 rounded-xl border text-xs transition ${selectedConv?.id === c.id ? 'bg-indigo-500/10 border-indigo-500/40' : 'border-transparent hover:bg-slate-100 dark:hover:bg-slate-800'}">
+                      <p class="font-semibold truncate">${escapeHtml(c.title)}</p>
+                      <p class="text-[11px] text-slate-400 mt-0.5">${c.messages.length} messages • ${formatRelativeTime(c.updatedAt)}</p>
+                    </button>
+                  `).join('')}
+                </div>
+              </div>
+
+              <div class="lg:col-span-2 p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex flex-col max-h-[500px]">
+                ${selectedConv ? `
+                  <div class="pb-3 mb-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+                    <div>
+                      <h3 class="font-bold text-sm">${escapeHtml(selectedConv.title)}</h3>
+                      <p class="text-[11px] text-slate-400">ID: ${selectedConv.id}</p>
+                    </div>
+                    <span class="text-xs text-slate-400">${selectedConv.messages.length} msgs</span>
+                  </div>
+                  <div class="flex-1 overflow-y-auto space-y-3 pr-1">
+                    ${selectedConv.messages.map(m => `
+                      <div class="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs">
+                        <div class="flex items-center justify-between mb-1">
+                          <span class="font-bold uppercase text-[10px] ${m.role === 'user' ? 'text-indigo-500' : 'text-emerald-500'}">${m.role}</span>
+                          <span class="text-[10px] text-slate-400">${formatRelativeTime(m.timestamp)}</span>
+                        </div>
+                        <p class="text-slate-700 dark:text-slate-300 whitespace-pre-wrap">${escapeHtml(m.content)}</p>
+                      </div>
+                    `).join('')}
+                  </div>
+                ` : '<p class="text-sm text-slate-400">Select a conversation to inspect.</p>'}
+              </div>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderBillingTab() {
+      const user = getCurrentUser();
+      const limits = getUserPlanLimits();
+      const isPro = user?.plan === 'pro';
+
+      return `
+        <div class="flex-1 overflow-y-auto p-4 sm:p-8">
+          <div class="max-w-4xl mx-auto space-y-6">
+            <div>
+              <h1 class="text-2xl font-extrabold">Billing & Plan Limits</h1>
+              <p class="text-sm text-slate-500 dark:text-slate-400">Manage your subscription with Stripe Test Mode.</p>
+            </div>
+
+            <div class="p-6 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div>
+                <span class="inline-block px-2.5 py-0.5 rounded-full text-xs font-bold ${isPro ? 'bg-indigo-500/20 text-indigo-400' : 'bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-300'} mb-2">Current Plan: ${limits.name}</span>
+                <h2 class="text-xl font-extrabold">$${limits.price}<span class="text-sm font-normal text-slate-400">/month</span></h2>
+                <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">${user?.messagesUsed || 0} of ${limits.messages} messages used • ${state.kbDocs.length} of ${limits.kbDocs} KB documents</p>
+              </div>
+              <div class="flex gap-2">
+                ${!isPro ? `
+                  <button type="button" id="billing-upgrade-btn" class="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-semibold text-sm shadow-lg shadow-indigo-500/25 transition">
+                    Upgrade to Pro ($29/mo)
+                  </button>
+                ` : `
+                  <button type="button" id="billing-downgrade-btn" class="px-4 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 hover:border-rose-500 text-xs font-semibold transition">
+                    Switch to Free
+                  </button>
+                `}
+              </div>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderDocsTab() {
+      const envSnippet = `# .env.local (for Next.js / Vite / Node backend)
+GEMINI_API_KEY="your_gemini_api_key_here"
+STRIPE_SECRET_KEY="sk_test_..."
+STRIPE_WEBHOOK_SECRET="whsec_..."
+NEXT_PUBLIC_APP_URL="http://localhost:3000"`;
+
+      return `
+        <div class="flex-1 overflow-y-auto p-4 sm:p-8">
+          <div class="max-w-4xl mx-auto space-y-6">
+            <div>
+              <h1 class="text-2xl font-extrabold">Setup, Environment & Deployment Guide</h1>
+              <p class="text-sm text-slate-500 dark:text-slate-400">Everything you need to run Come and Build locally and deploy it to production.</p>
+            </div>
+
+            <div class="p-6 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4 text-sm">
+              <h2 class="font-bold text-base">1. Run Locally (Zero Dependencies)</h2>
+              <p class="text-slate-600 dark:text-slate-300">This MVP is a self-contained single-file web app. Save it as <code class="font-mono text-indigo-500">index.html</code> and open it directly in any browser, or serve it locally:</p>
+              <pre class="p-3.5 rounded-xl bg-slate-950 text-slate-200 text-xs font-mono overflow-x-auto"><code>npx serve .</code></pre>
+
+              <h2 class="font-bold text-base pt-2">2. Production Environment Variables</h2>
+              <p class="text-slate-600 dark:text-slate-300">When moving API keys & Stripe webhooks to a server (Vercel Edge Functions or Express), set these variables:</p>
+              <div class="relative">
+                <pre class="p-3.5 rounded-xl bg-slate-950 text-indigo-200 text-xs font-mono overflow-x-auto"><code>${escapeHtml(envSnippet)}</code></pre>
+                <button type="button" id="copy-env-btn" class="absolute top-2.5 right-2.5 px-2.5 py-1 rounded-lg bg-slate-800 text-xs text-indigo-300 hover:text-white">Copy</button>
+              </div>
+
+              <h2 class="font-bold text-base pt-2">3. One-Command Deploy (Vercel / Netlify)</h2>
+              <ul class="list-disc pl-5 space-y-1.5 text-slate-600 dark:text-slate-300">
+                <li>Place <code class="font-mono">index.html</code> inside your GitHub repository.</li>
+                <li>Import the repo into <strong>Vercel</strong> or <strong>Netlify</strong> — zero build command required.</li>
+                <li>Add a serverless <code class="font-mono">/api/chat</code> proxy route to keep your <code class="font-mono">GEMINI_API_KEY</code> and <code class="font-mono">STRIPE_SECRET_KEY</code> private.</li>
+              </ul>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderLiveFloatingWidget() {
+      const root = document.getElementById('live-widget-root');
+      const w = state.widgetConfig;
+      if (state.view !== 'studio' || !w.livePreviewEnabled) {
+        root.classList.add('hidden');
+        root.innerHTML = '';
+        return;
+      }
+
+      const posClass = w.position === 'bottom-left' ? 'bottom-5 left-5' : 'bottom-5 right-5';
+      root.className = `fixed z-40 ${posClass}`;
+      root.innerHTML = `
+        ${w.widgetOpen ? `
+          <div class="mb-3 w-80 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden flex flex-col h-96">
+            <div class="px-4 py-3 text-white flex items-center justify-between" style="background:${w.accentColor}">
+              <span class="font-bold text-sm">${escapeHtml(w.agentName)}</span>
+              <button type="button" id="floating-close-btn" class="text-white/80 hover:text-white">✕</button>
+            </div>
+            <div class="flex-1 p-3 overflow-y-auto space-y-2 text-xs">
+              ${w.widgetMessages.map(m => `
+                <div class="flex ${m.role === 'user' ? 'justify-end' : 'justify-start'}">
+                  <div class="max-w-[85%] px-3 py-2 rounded-xl ${m.role === 'user' ? 'text-white' : 'bg-slate-100 dark:bg-slate-800'}" style="${m.role === 'user' ? `background:${w.accentColor}` : ''}">
+                    ${escapeHtml(m.content)}
+                  </div>
+                </div>
+              `).join('')}
+            </div>
+            <form id="floating-widget-form" class="p-2.5 border-t border-slate-200 dark:border-slate-800 flex gap-1.5">
+              <input id="floating-widget-input" type="text" placeholder="Ask anything..." class="flex-1 px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-950 text-xs focus:outline-none" />
+              <button type="submit" class="px-3 py-1.5 rounded-lg text-white text-xs font-semibold" style="background:${w.accentColor}">Send</button>
+            </form>
+          </div>
+        ` : ''}
+        <button type="button" id="floating-launcher-btn" class="w-14 h-14 rounded-full text-white shadow-2xl flex items-center justify-center text-xl hover:scale-105 transition ml-auto" style="background:${w.accentColor}">
+          ${w.widgetOpen ? '✕' : '💬'}
+        </button>
+      `;
+
+      document.getElementById('floating-launcher-btn')?.addEventListener('click', () => {
+        state.widgetConfig.widgetOpen = !state.widgetConfig.widgetOpen;
+        renderLiveFloatingWidget();
+      });
+      document.getElementById('floating-close-btn')?.addEventListener('click', () => {
+        state.widgetConfig.widgetOpen = false;
+        renderLiveFloatingWidget();
+      });
+      document.getElementById('floating-widget-form')?.addEventListener('submit', e => {
+        e.preventDefault();
+        const inp = document.getElementById('floating-widget-input');
+        handleWidgetTestMessage(inp.value);
+      });
+    }
+
+    async function handleWidgetTestMessage(raw) {
+      const text = (raw || '').trim();
+      if (!text) return;
+      state.widgetConfig.widgetMessages.push({ role: 'user', content: text });
+      render();
+      const chunks = retrieveTopChunks(text, state.kbDocs, 2);
+      const reply = await callLLM({
+        userMessage: text,
+        history: [],
+        systemPrompt: state.agentConfig.systemPrompt,
+        temperature: state.agentConfig.temperature,
+        ragChunks: chunks
+      }).catch(err => `Error: ${err.message}`);
+      state.widgetConfig.widgetMessages.push({ role: 'assistant', content: reply });
+      saveState();
+      render();
+    }
+
+    /*************************************************************************
+     * 9. EVENT BINDINGS & MAIN RENDER LOOP
+     *************************************************************************/
+
+    function bindEvents() {
+      // Landing events
+      document.getElementById('theme-toggle-btn')?.addEventListener('click', toggleTheme);
+      document.getElementById('nav-demo-btn')?.addEventListener('click', loginAsDemo);
+      document.getElementById('hero-demo-btn')?.addEventListener('click', loginAsDemo);
+      document.getElementById('nav-signin-btn')?.addEventListener('click', () => { state.authMode = 'signin'; state.view = 'auth'; render(); });
+      document.getElementById('nav-signup-btn')?.addEventListener('click', () => { state.authMode = 'signup'; state.view = 'auth'; render(); });
+      document.getElementById('hero-signup-btn')?.addEventListener('click', () => { state.authMode = 'signup'; state.view = 'auth'; render(); });
+      document.querySelectorAll('.landing-start-btn').forEach(b => b.addEventListener('click', () => { state.authMode = 'signup'; state.view = 'auth'; render(); }));
+      document.querySelectorAll('.landing-pro-btn').forEach(b => b.addEventListener('click', () => { loginAsDemo(); state.activeTab = 'billing'; render(); }));
+
+      // Auth events
+      document.getElementById('auth-back-btn')?.addEventListener('click', () => { state.view = 'landing'; render(); });
+      document.getElementById('auth-demo-btn')?.addEventListener('click', loginAsDemo);
+      document.getElementById('auth-switch-btn')?.addEventListener('click', () => {
+        state.authMode = state.authMode === 'signin' ? 'signup' : 'signin';
+        render();
+      });
+      document.getElementById('auth-form')?.addEventListener('submit', e => {
+        e.preventDefault();
+        const email = document.getElementById('auth-email').value.trim().toLowerCase();
+        const password = document.getElementById('auth-password').value;
+        if (state.authMode === 'signup') {
+          const name = document.getElementById('auth-name').value.trim();
+          if (state.users.some(u => u.email === email)) {
+            showToast('An account with this email already exists.', 'error');
+            return;
+          }
+          const newUser = { id: uid('usr'), name, email, password, plan: 'free', messagesUsed: 0, createdAt: new Date().toISOString() };
+          state.users.push(newUser);
+          state.currentUserId = newUser.id;
+          state.view = 'studio';
+          saveState();
+          showToast(`Welcome, ${name}!`, 'success');
+          render();
+        } else {
+          const found = state.users.find(u => u.email === email && u.password === password);
+          if (!found) {
+            showToast('Invalid email or password. Try the Demo Account!', 'error');
+            return;
+          }
+          state.currentUserId = found.id;
+          state.view = 'studio';
+          saveState();
+          showToast(`Welcome back, ${found.name}!`, 'success');
+          render();
+        }
+      });
+
+      // Studio Sidebar & Navigation
+      document.getElementById('mobile-menu-btn')?.addEventListener('click', () => { state.mobileSidebarOpen = true; render(); });
+      document.getElementById('mobile-sidebar-backdrop')?.addEventListener('click', () => { state.mobileSidebarOpen = false; render(); });
+      document.getElementById('mobile-new-chat-btn')?.addEventListener('click', createNewConversation);
+      document.getElementById('new-chat-btn')?.addEventListener('click', createNewConversation);
+      document.getElementById('studio-theme-btn')?.addEventListener('click', toggleTheme);
+      document.getElementById('studio-logout-btn')?.addEventListener('click', logout);
+
+      document.querySelectorAll('.nav-tab-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+          state.activeTab = btn.dataset.tab;
+          state.mobileSidebarOpen = false;
+          saveState();
+          render();
+        });
+      });
+
+      document.getElementById('conv-search-input')?.addEventListener('input', e => {
+        state.convSearch = e.target.value;
+        render();
+        const el = document.getElementById('conv-search-input');
+        if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); }
+      });
+
+      document.querySelectorAll('.select-conv-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+          state.activeConversationId = btn.dataset.selectConv;
+          state.activeTab = 'chat';
+          state.mobileSidebarOpen = false;
+          saveState();
+          render();
+        });
+      });
+
+      document.querySelectorAll('.delete-conv-btn').forEach(btn => {
+        btn.addEventListener('click', e => {
+          e.stopPropagation();
+          deleteConversation(btn.dataset.deleteConv);
+        });
+      });
+
+      // Chat Tab events
+      document.getElementById('toggle-config-btn')?.addEventListener('click', () => {
+        state.configPanelOpen = !state.configPanelOpen;
+        render();
+      });
+
+      document.querySelectorAll('.quick-prompt-btn').forEach(btn => {
+        btn.addEventListener('click', () => sendChatMessage(btn.dataset.quickPrompt));
+      });
+
+      const chatInput = document.getElementById('chat-input');
+      chatInput?.addEventListener('keydown', e => {
+        if (e.key === 'Enter' && !e.shiftKey) {
+          e.preventDefault();
+          sendChatMessage(chatInput.value);
+        }
+      });
+      document.getElementById('chat-composer-form')?.addEventListener('submit', e => {
+        e.preventDefault();
+        if (chatInput) sendChatMessage(chatInput.value);
+      });
+
+      // Copy code blocks inside messages
+      document.querySelectorAll('.copy-code-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const code = btn.closest('.group')?.querySelector('pre code')?.textContent || '';
+          copyTextToClipboard(code, 'Code snippet copied!');
+        });
+      });
+
+      // Agent Config bindings
+      document.getElementById('cfg-agent-name')?.addEventListener('input', e => {
+        state.agentConfig.name = e.target.value;
+        saveState();
+      });
+      document.getElementById('cfg-system-prompt')?.addEventListener('input', e => {
+        state.agentConfig.systemPrompt = e.target.value;
+        saveState();
+      });
+      document.getElementById('cfg-temperature')?.addEventListener('input', e => {
+        state.agentConfig.temperature = parseFloat(e.target.value);
+        const valEl = document.getElementById('cfg-temp-val');
+        if (valEl) valEl.textContent = state.agentConfig.temperature;
+        saveState();
+      });
+      document.getElementById('cfg-rag-toggle')?.addEventListener('change', e => {
+        state.agentConfig.ragEnabled = e.target.checked;
+        saveState();
+        render();
+      });
+      document.getElementById('cfg-api-key')?.addEventListener('input', e => {
+        state.customApiKey = e.target.value.trim();
+        saveState();
+      });
+      document.getElementById('save-current-prompt-btn')?.addEventListener('click', openNewPromptModal);
+
+      document.querySelectorAll('.apply-prompt-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const found = state.savedPrompts.find(p => p.id === btn.dataset.applyPrompt);
+          if (found) {
+            state.agentConfig.systemPrompt = found.prompt;
+            saveState();
+            showToast(`Applied "${found.name}"`, 'success');
+            render();
+          }
+        });
+      });
+      document.querySelectorAll('.delete-prompt-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+          state.savedPrompts = state.savedPrompts.filter(p => p.id !== btn.dataset.deletePrompt);
+          saveState();
+          render();
+        });
+      });
+
+      // Knowledge Base events
+      document.getElementById('kb-file-input')?.addEventListener('change', e => {
+        const file = e.target.files?.[0];
+        if (!file) return;
+        const reader = new FileReader();
+        reader.onload = () => addKbDocument(file.name, String(reader.result || ''), 'file');
+        reader.readAsText(file);
+      });
+      document.getElementById('kb-manual-form')?.addEventListener('submit', e => {
+        e.preventDefault();
+        const title = document.getElementById('kb-title').value;
+        const url = document.getElementById('kb-url').value.trim();
+        const content = document.getElementById('kb-content').value;
+        addKbDocument(title, content, url ? 'url' : 'manual', url);
+      });
+      document.getElementById('kb-test-form')?.addEventListener('submit', e => {
+        e.preventDefault();
+        const q = document.getElementById('kb-test-query').value.trim();
+        state.kbSearchQuery = q;
+        state.kbSearchResults = q ? retrieveTopChunks(q, state.kbDocs, 3) : null;
+        render();
+      });
+      document.querySelectorAll('.delete-doc-btn').forEach(btn => {
+        btn.addEventListener('click', () => deleteKbDocument(btn.dataset.deleteDoc));
+      });
+
+      // Widget Tab events
+      document.getElementById('widget-live-toggle')?.addEventListener('change', e => {
+        state.widgetConfig.livePreviewEnabled = e.target.checked;
+        saveState();
+        renderLiveFloatingWidget();
+      });
+      document.getElementById('w-name')?.addEventListener('input', e => { state.widgetConfig.agentName = e.target.value; saveState(); render(); });
+      document.getElementById('w-subtitle')?.addEventListener('input', e => { state.widgetConfig.subtitle = e.target.value; saveState(); render(); });
+      document.getElementById('w-welcome')?.addEventListener('input', e => {
+        state.widgetConfig.welcomeMessage = e.target.value;
+        if (state.widgetConfig.widgetMessages[0]) state.widgetConfig.widgetMessages[0].content = e.target.value;
+        saveState();
+      });
+      document.getElementById('w-position')?.addEventListener('change', e => { state.widgetConfig.position = e.target.value; saveState(); render(); });
+      document.querySelectorAll('.widget-color-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+          state.widgetConfig.accentColor = btn.dataset.widgetColor;
+          saveState();
+          render();
+        });
+      });
+      document.getElementById('copy-embed-btn')?.addEventListener('click', () => {
+        const w = state.widgetConfig;
+        const snippet = `<script src="https://cdn.comeandbuild.io/widget.js" data-agent-id="${getCurrentUser()?.id || 'demo'}" data-name="${w.agentName}" data-color="${w.accentColor}" data-position="${w.position}" async><\/script>`;
+        copyTextToClipboard(snippet, 'Embed script copied!');
+      });
+      document.getElementById('widget-preview-form')?.addEventListener('submit', e => {
+        e.preventDefault();
+        const inp = document.getElementById('widget-preview-input');
+        handleWidgetTestMessage(inp.value);
+      });
+
+      // Admin events
+      document.getElementById('export-json-btn')?.addEventListener('click', exportConversationsJson);
+      document.getElementById('admin-search-input')?.addEventListener('input', e => {
+        state.adminSearch = e.target.value;
+        render();
+        const el = document.getElementById('admin-search-input');
+        if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); }
+      });
+      document.querySelectorAll('.admin-conv-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+          state.adminSelectedConvId = btn.dataset.adminConv;
+          render();
+        });
+      });
+
+      // Billing events
+      document.getElementById('billing-upgrade-btn')?.addEventListener('click', openStripeCheckoutModal);
+      document.getElementById('billing-downgrade-btn')?.addEventListener('click', () => {
+        const user = getCurrentUser();
+        if (user) { user.plan = 'free'; saveState(); showToast('Switched to Free plan.', 'info'); render(); }
+      });
+
+      // Docs events
+      document.getElementById('copy-env-btn')?.addEventListener('click', () => {
+        copyTextToClipboard(`GEMINI_API_KEY="your_gemini_api_key_here"\nSTRIPE_SECRET_KEY="sk_test_..."\nSTRIPE_WEBHOOK_SECRET="whsec_..."\nNEXT_PUBLIC_APP_URL="http://localhost:3000"`, 'Env template copied!');
+      });
+    }
+
+    function render() {
+      applyTheme();
+      const app = document.getElementById('app');
+      if (!app) return;
+
+      if (state.view === 'landing') {
+        app.innerHTML = renderLandingView();
+      } else if (state.view === 'auth') {
+        app.innerHTML = renderAuthView();
+      } else {
+        if (!getCurrentUser()) {
+          state.view = 'landing';
+          app.innerHTML = renderLandingView();
+        } else {
+          app.innerHTML = renderStudioView();
+        }
+      }
+
+      bindEvents();
+      renderLiveFloatingWidget();
+    }
+
+    // Boot application safely on DOM ready
+    window.addEventListener('DOMContentLoaded', () => {
+      render();
+    });
+  </script>
+</body>
+</html>

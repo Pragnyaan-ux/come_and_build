@@ -1,0 +1,14 @@
+{
+  "name": "come-and-build",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Come and Build — AI Agent & Chatbot Studio MVP with RAG, Widget Embed & Stripe Billing",
+  "scripts": {
+    "dev": "npx vercel dev",
+    "start": "npx serve ."
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
