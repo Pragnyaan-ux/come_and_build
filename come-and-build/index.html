@@ -518,70 +518,30 @@ Your agent automatically uses your latest System Prompt and Knowledge Base docum
     async function callLLM({ userMessage, history, systemPrompt, temperature, ragChunks }) {
       const effectiveKey = (state.customApiKey || RUNTIME_API_KEY || '').trim();
 
-      let fullSystem = systemPrompt || 'You are a helpful AI assistant.';
-      if (ragChunks && ragChunks.length > 0) {
-        const contextBlock = ragChunks
-          .map((c, i) => `[Source ${i + 1}: ${c.docTitle}]\n${c.text}`)
-          .join('\n\n');
-        fullSystem += `\n\nUse the following retrieved Knowledge Base context to answer accurately. Cite the source name when relevant:\n\n${contextBlock}`;
-      }
-
-      // If no API key is configured, return an intelligent RAG-grounded local response
+      // 1. If running on Vercel without a local override key, use the secure /api/chat proxy
       if (!effectiveKey) {
-        await new Promise(r => setTimeout(r, 450));
-        if (ragChunks && ragChunks.length > 0) {
-          const top = ragChunks[0];
-          return `Based on **${top.docTitle}**:\n\n${top.text}\n\n*(Local Demo Mode — add a Gemini API key in the **Agent Config** panel to enable live LLM generation.)*`;
-        }
-        return `I received your message: *"${userMessage}"*.\n\n- **Active Agent:** ${state.agentConfig.name}\n- **RAG Status:** ${state.agentConfig.ragEnabled ? `Enabled (${state.kbDocs.length} docs indexed)` : 'Disabled'}\n\n*(Running in Local Demo Mode. Add a Gemini API key in **Agent Config** to stream live responses from \`${GEMINI_MODEL}\`.)*`;
-      }
-
-      const contents = [];
-      (history || []).slice(-8).forEach(m => {
-        contents.push({
-          role: m.role === 'assistant' ? 'model' : 'user',
-          parts: [{ text: m.content }]
-        });
-      });
-      contents.push({ role: 'user', parts: [{ text: userMessage }] });
-
-      const payload = {
-        systemInstruction: { parts: [{ text: fullSystem }] },
-        contents,
-        generationConfig: {
-          temperature: Number(temperature) || 0.4,
-          maxOutputTokens: 1024
-        }
-      };
-
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${encodeURIComponent(effectiveKey)}`;
-      const delays = [800, 1600, 3200];
-
-      for (let attempt = 0; attempt <= delays.length; attempt++) {
         try {
-          const res = await fetch(url, {
+          const proxyRes = await fetch('/api/chat', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload)
+            body: JSON.stringify({
+              userMessage,
+              history: (history || []).slice(-10),
+              systemPrompt: systemPrompt || 'You are a helpful AI assistant.',
+              temperature: Number(temperature) || 0.4,
+              ragChunks: ragChunks || []
+            })
           });
-          if (!res.ok) {
-            const errData = await res.json().catch(() => ({}));
-            throw new Error(errData.error?.message || `HTTP ${res.status}`);
-          }
-          const data = await res.json();
-          const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-          if (!text) throw new Error('Empty response from Gemini API');
-          return text;
-        } catch (err) {
-          if (attempt < delays.length) {
-            await new Promise(r => setTimeout(r, delays[attempt]));
+
+          if (proxyRes.ok) {
+            const data = await proxyRes.json();
+            if (data && data.reply) return data.reply;
           } else {
-            // Graceful fallback with RAG context if API fails
-            if (ragChunks && ragChunks.length > 0) {
-              return `*(API unreachable: ${err.message}. Showing top Knowledge Base match instead)*\n\n**${ragChunks[0].docTitle}:**\n${ragChunks[0].text}`;
-            }
-            throw err;
+            const errData = await proxyRes.json().catch(() => ({}));
+            return `**Backend Error (HTTP ${proxyRes.status}):** ${errData.error || 'Could not reach /api/chat'}\n\n- Check Vercel **Project Settings → Environment Variables** for \`GEMINI_API_KEY\`.\n- Make sure \`come-and-build/api/chat.js\` is pushed to GitHub.`;
           }
+        } catch (err) {
+          return `**Connection Error:** ${err.message}\n\n*(Could not reach \`/api/chat\`. If you are testing locally, run \`npx vercel dev\` or paste a Gemini API key in **Agent Config**.)*`;
         }
       }
     }
